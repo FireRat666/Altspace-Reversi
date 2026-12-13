@@ -329,6 +329,7 @@
         black: '#111111',
         white: '#EEEEEE',
         valid: '#50ABF2',    // Blue hint for valid moves
+        lastMove: '#FF3B30', // Dot on the disc placed last
         selected: '#76F250'  // Green highlight (not strictly used in Reversi click-to-place)
     };
 
@@ -675,6 +676,7 @@
         const prev = sounds.prev;
         sounds.prev = JSON.parse(key);
         sounds.prevKey = key;
+        if (prev) { try { noteLastMove(prev, sounds.prev); } catch (e) { console.warn("Last move marker error", e); } }
         if (sounds.live && prev) {
             try { chooseSounds(prev, sounds.prev); } catch (e) { console.warn("Sound error", e); }
         }
@@ -1028,6 +1030,49 @@
         syncBoard();
     }
 
+    // --- Last move marker ---
+    // A small dot on the piece played last, so everyone can see what just changed. It is worked out by
+    // comparing each new board with the one before (see soundForState), so after joining it appears
+    // from the next move.
+    let lastMoveCells = [];
+    let lastMoveMarker = null;
+    let lastMoveMaking = null;
+    async function makeLastMoveMarker(dots, radius, flatten, colorHex) {
+        const root = await new BS.GameObject("LastMoveMarker").Async();
+        await root.SetParent(state.piecesRoot, false);
+        await root.AddComponent(new BS.Transform());
+        for (let i = 0; i < dots.length; i++) {
+            const dot = await createBanterObject(root, BS.GeometryType.SphereGeometry, { radius }, colorHex,
+                new BS.Vector3(...dots[i]), false, 1.0, null, `last_move_dot_${i}`);
+            dot.GetComponent(BS.ComponentType.Transform).localScale = new BS.Vector3(...flatten);
+        }
+        return root;
+    }
+    async function placeLastMoveMarker(pos, make) {
+        if (!pos) { if (lastMoveMarker) lastMoveMarker.SetActive(false); return; }
+        if (!lastMoveMarker) {
+            lastMoveMaking = lastMoveMaking || make();
+            lastMoveMarker = await lastMoveMaking;
+        }
+        lastMoveMarker.GetComponent(BS.ComponentType.Transform).localPosition = pos;
+        lastMoveMarker.SetActive(true);
+    }
+
+    // The one cell that was filled by the last move; cleared by anything else (reset, a new game).
+    function noteLastMove(prev, next) {
+        const changes = boardDiff(prev.board, next.board);
+        if (!changes.length) return;
+        const added = changes.filter(d => !d.was && d.now);
+        lastMoveCells = added.length === 1 ? [[added[0].r, added[0].c]] : [];
+    }
+
+    function lastMovePos() {
+        const cell = lastMoveCells[0];
+        if (!cell || reversiGame.gameOver || !reversiGame.board[cell[0]][cell[1]]) return null;
+        const size = state.tileSize;
+        return new BS.Vector3(cell[1] * size - state.offset, config.useCustomModels ? 0.2 : 0.15, cell[0] * size - state.offset);
+    }
+
     async function syncBoard() {
         soundForState();
         if (state.syncLock) {
@@ -1119,6 +1164,7 @@
                 }
             }
             await Promise.all(syncPromises);
+            await placeLastMoveMarker(lastMovePos(), () => makeLastMoveMarker([[0, 0, 0]], 0.07, [1, 0.35, 1], COLORS.lastMove));
             updateTurnBoard();
 
             // Highlight Valid Moves
@@ -1258,7 +1304,7 @@
     // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
-        const P = { seats: {}, lastActionTime: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
+        const P = { seats: {}, lastActionTime: 0, seenAt: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
         const v3 = a => Array.isArray(a) ? new BS.Vector3(...a) : a;
 
         const me = () => {
@@ -1268,10 +1314,12 @@
         const AI_UID = 'ai';
         const isAI = side => !!(P.seats[side] && P.seats[side].ai);
         const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
-        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds.
+        // Idle: it is that side's turn and nothing has happened for lockTimeout seconds. Timed on this
+        // device's clock from when the last action arrived here, because players' clocks can be minutes
+        // apart and lastActionTime comes from whoever wrote it.
         const idle = side => {
             if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
-            return Date.now() - P.lastActionTime > config.lockTimeout * 1000;
+            return Date.now() - P.seenAt > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
         const isHost = () => {
@@ -1289,13 +1337,16 @@
             data.lastActionTime = Date.now();
             P.data = data;
             P.lastActionTime = data.lastActionTime;
+            P.seenAt = Date.now();
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
             P.data = data || null;
             P.seats = (data && data.seats) || {};
-            P.lastActionTime = (data && data.lastActionTime) || 0;
+            const t = (data && data.lastActionTime) || 0;
+            if (t !== P.lastActionTime) P.seenAt = Date.now();
+            P.lastActionTime = t;
             update();
             checkAI();
         }
