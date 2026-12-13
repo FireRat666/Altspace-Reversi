@@ -308,7 +308,8 @@
                 board: this.board,
                 currentPlayer: this.currentPlayer,
                 winner: this.winner,
-                gameOver: this.gameOver
+                gameOver: this.gameOver,
+                skippedTurn: !!this.skippedTurn
             };
         }
 
@@ -317,6 +318,7 @@
             this.currentPlayer = state.currentPlayer;
             this.winner = state.winner;
             this.gameOver = state.gameOver;
+            this.skippedTurn = !!state.skippedTurn;
         }
     }
 
@@ -343,6 +345,7 @@
     const state = {
         tiles: {},
         pieces: {}, // Map "row_col" -> GameObject
+        models: {}, // Map "row_col" -> { 1: black model, 2: white model } (custom models)
         crowns: {},
         boardRoot: null,
         piecesRoot: null,
@@ -510,6 +513,7 @@
 
                     // Lazy Instantiation: don't create pieces yet
                     state.pieces[squareId] = null; 
+                    state.models[squareId] = null;
                     state.crowns[squareId] = null;
                 })());
             }
@@ -845,6 +849,8 @@
         const score = `Black ${black} - ${white} White`;
         if (g.winner === 'draw') return `Draw!  ${score}`;
         if (g.winner) return `${names[g.winner]} wins!  ${score}`;
+        // The other side had no move, so the same player goes again.
+        if (g.skippedTurn) return `${names[g.currentPlayer === 1 ? 2 : 1]} can't move - ${names[g.currentPlayer]} again  ${score}`;
         return `${names[g.currentPlayer]}'s turn  ${score}`;
     }
 
@@ -1098,38 +1104,36 @@
                         if (cell === 0) {
                             // Hide existing
                             if (state.pieces[key]) state.pieces[key].SetActive(false);
+                            const set = state.models[key];
+                            if (set) { if (set[1]) set[1].SetActive(false); if (set[2]) set[2].SetActive(false); }
                             if (state.crowns[key]) state.crowns[key].SetActive(false);
                         } else {
-                            // 1. Handle Piece Destuction/Creation for Custom Models
-                            let piece = state.pieces[key];
-                            if (piece && config.useCustomModels) {
-                                // If type mismatch, destroy it
-                                if (piece.currentType !== cell) {
-                                    piece.Destroy();
-                                    state.pieces[key] = null;
-                                    piece = null;
-                                }
+                            // 1. Custom models: each square keeps a black and a white model (made the
+                            // first time it needs them) and shows one, so a flip doesn't reload a model.
+                            let piece = config.useCustomModels ? null : state.pieces[key];
+                            if (config.useCustomModels) {
+                                const set = state.models[key] || (state.models[key] = {});
+                                if (!set[cell]) set[cell] = await createCustomPiece(state.piecesRoot, cell, new BS.Vector3(xPos, 0.1, zPos));
+                                const other = set[cell === 1 ? 2 : 1];
+                                if (other) other.SetActive(false);
+                                piece = set[cell];
                             }
 
-                            // 2. Create if missing
-                            if (!piece) {
-                                if (config.useCustomModels) {
-                                    piece = await createCustomPiece(state.piecesRoot, cell, new BS.Vector3(xPos, 0.1, zPos));
-                                } else {
-                                    piece = await createBanterObject(
-                                        state.piecesRoot,
-                                        BS.GeometryType.SphereGeometry,
-                                        { radius: 0.2, height: 0.1 },
-                                        COLORS.black, 
-                                        new BS.Vector3(xPos, 0.11, zPos), // Resting on the square
-                                        false,
-                                        1.0,
-                                        null,
-                                        `piece_${key}`
-                                    );
-                                    const pt = piece.GetComponent(BS.ComponentType.Transform);
-                                    pt.localScale = new BS.Vector3(1, 0.3, 1);
-                                }
+                            // 2. Create if missing (plain discs: one per square, recoloured)
+                            if (!piece && !config.useCustomModels) {
+                                piece = await createBanterObject(
+                                    state.piecesRoot,
+                                    BS.GeometryType.SphereGeometry,
+                                    { radius: 0.2, height: 0.1 },
+                                    COLORS.black, 
+                                    new BS.Vector3(xPos, 0.11, zPos), // Resting on the square
+                                    false,
+                                    1.0,
+                                    null,
+                                    `piece_${key}`
+                                );
+                                const pt = piece.GetComponent(BS.ComponentType.Transform);
+                                pt.localScale = new BS.Vector3(1, 0.3, 1);
                                 state.pieces[key] = piece;
                             }
 
@@ -1338,10 +1342,21 @@
             P.data = data;
             P.lastActionTime = data.lastActionTime;
             P.seenAt = Date.now();
+            // Every write is marked, so we can tell if it never came back from the space: two people
+            // moving at the same moment both write the whole state, and only the last write stays.
+            const writeId = Math.random().toString(36).slice(2, 10);
+            data.writeId = writeId;
+            P.sent = { id: writeId, confirmed: false };
+            clearTimeout(P.sentTimer);
+            P.sentTimer = setTimeout(() => {
+                if (P.sent && P.sent.id === writeId && !P.sent.confirmed) notice("Your move was lost: someone moved at the same time");
+                P.sent = null;
+            }, 5000);
             return data;
         }
         // Call with every game state loaded from the space.
         function load(data) {
+            if (P.sent && data && data.writeId === P.sent.id) P.sent.confirmed = true;
             P.data = data || null;
             P.seats = (data && data.seats) || {};
             const t = (data && data.lastActionTime) || 0;
