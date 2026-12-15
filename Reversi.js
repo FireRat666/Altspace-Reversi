@@ -1083,8 +1083,11 @@
         }
         return root;
     }
-    async function placeLastMoveMarker(pos, make) {
-        if (!pos) { if (lastMoveMarker) lastMoveMarker.SetActive(false); return; }
+    // `where` gives the marker's position, asked again after building it: the board may have moved on
+    // (a reset, another move) while the marker was being made.
+    async function placeLastMoveMarker(where, make) {
+        const pos0 = where();
+        if (!pos0) { if (lastMoveMarker) lastMoveMarker.SetActive(false); return; }
         if (!lastMoveMarker) {
             // A marker that fails to build is only a missing marker: the board update carries on, and
             // the next move tries again.
@@ -1093,6 +1096,8 @@
             catch (e) { console.warn("Last-move marker failed", e); lastMoveMaking = null; return; }
             if (!lastMoveMarker) { lastMoveMaking = null; return; }
         }
+        const pos = where();
+        if (!pos) { lastMoveMarker.SetActive(false); return; }
         lastMoveMarker.GetComponent(BS.ComponentType.Transform).localPosition = pos;
         lastMoveMarker.SetActive(true);
     }
@@ -1201,7 +1206,7 @@
                 }
             }
             await Promise.all(syncPromises);
-            await placeLastMoveMarker(lastMovePos(), () => makeLastMoveMarker([[0, 0, 0]], 0.07, [1, 0.35, 1], COLORS.lastMove));
+            await placeLastMoveMarker(lastMovePos, () => makeLastMoveMarker([[0, 0, 0]], 0.07, [1, 0.35, 1], COLORS.lastMove));
             updateTurnBoard();
 
             // Highlight Valid Moves
@@ -1452,6 +1457,7 @@
             const hit = id ? P.sent.find(w => w.id === id) : null;
             const done = new Set(hit ? [hit.id, ...hit.contains] : []);
             for (const w of P.sent) if (!isBoardKind(w.kind) && keeps(w.changes, data && data.seats)) done.add(w.id);
+            const resetDone = P.sent.some(w => done.has(w.id) && w.kind === 'reset');
             for (const w of P.sent) if (done.has(w.id)) clearTimeout(w.timer);
             P.sent = P.sent.filter(w => !done.has(w.id));
             const t = (data && data.lastActionTime) || 0;
@@ -1466,6 +1472,7 @@
             for (const w of P.sent) Object.assign(P.seats, w.changes);
             P.lastActionTime = t;
             if (!P.sent.some(w => isBoardKind(w.kind))) showLost();
+            if (resetDone && !opts.optimistic) { notice("Game reset"); if (opts.onSeats) opts.onSeats(); }
             update();
             checkAI();
         }
@@ -1491,7 +1498,13 @@
         // shows a notice and returns false when someone else holds it.
         // True if the local player could move for `side` now (their seat, a free seat or no seat),
         // without taking the seat or showing a notice.
+        // True while our reset is on its way on a board that only clears when it comes back: a move now
+        // would be made on the old game.
+        function resetPending() {
+            return !opts.optimistic && P.sent.some(w => w.kind === 'reset');
+        }
         function couldMove(side) {
+            if (resetPending()) return false;
             const seat = P.seats[side];
             if (!seat) return true;
             if (seat.ai) return false;
@@ -1500,6 +1513,7 @@
         }
 
         function mayMove(side) {
+            if (resetPending()) { notice("Resetting..."); return false; }
             const seat = P.seats[side];
             if (!seat) return true;
             if (seat.ai) {
@@ -1552,7 +1566,8 @@
             P.nextKind = 'reset';
             opts.reset();
             P.nextKind = null;
-            notice("Game reset");
+            // Boards that change only when the write comes back say so once it has (see load).
+            notice(opts.optimistic ? "Game reset" : "Resetting...");
         }
 
         // --- AI player ---
@@ -1568,7 +1583,7 @@
             return uids.sort()[0] || null;
         }
         // VS AI: adds an AI to a free seat (the one the clicker isn't in), then steps through the
-        // levels, then removes it. In a game under way only its seated players (or the host) may.
+        // levels, then removes it. In a game under way only its seated players (or the host) may, or anyone when no person is seated.
         function clickAI() {
             if (!opts.ai) return;
             const levels = opts.ai.levels;
