@@ -1057,8 +1057,8 @@
         
         if (game.gameOver || state.isSyncing) return;
         if (game.getCaptures(row, col, game.currentPlayer).length === 0) return;
+        if (turnOnCooldown(game.currentPlayer)) return; // (first: mayMove may take an idle seat, which only the move should write)
         if (!panel.mayMove(game.currentPlayer)) return;
-        if (turnOnCooldown(game.currentPlayer)) return;
         const side = game.currentPlayer;
 
         const captures = game.getCaptures(row, col, game.currentPlayer);
