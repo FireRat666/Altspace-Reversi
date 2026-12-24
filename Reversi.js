@@ -412,6 +412,7 @@
             root: () => state.boardRoot,
             buildBoard,
             clearBoard: () => {
+                drawGen++; // a draw still running stops (see fresh)
                 state.boardRoot = state.piecesRoot = lastMoveMarker = lastMoveMaking = null;
                 state.tiles = {};
                 state.pieces = {};
@@ -464,7 +465,18 @@
     }
 
     // A small gold crown: an open band with five points round its top edge.
+    // Objects made while the board is deleted (a draw still running when the player walked away) are deleted
+    // at once, and the draw that made them stops: it would otherwise work on the cleared board (see clearBoard).
+    let drawGen = 0;
+    const STALE = new Error("board deleted");
+    function fresh(gen, obj) {
+        if (gen === drawGen) return obj;
+        try { if (obj) obj.Destroy(); } catch (e) { }
+        throw STALE;
+    }
+
     async function createCrown(pos) {
+        const gen = drawGen; // (see fresh)
         const crown = await new BS.GameObject("Crown").Async();
         await crown.SetParent(state.piecesRoot, false);
         const t = await crown.AddComponent(new BS.Transform());
@@ -490,7 +502,7 @@
                 new BS.Vector3(Math.sin(a) * radius, 0.06, Math.cos(a) * radius));
             point.GetComponent(BS.ComponentType.Transform).localEulerAngles = new BS.Vector3(0, a * 180 / Math.PI, 45);
         }
-        return crown;
+        return fresh(gen, crown);
     }
 
     async function setupGrid() {
@@ -590,6 +602,7 @@
     }
 
     async function createBanterObject(parent, type, dims, colorHex, pos, hasCollider = false, opacity = 1.0, colliderDims = null, cacheBust = null) {
+        const gen = drawGen; // (see fresh)
         const obj = await new BS.GameObject("Geo").Async();
         try { await obj.SetParent(parent, false); }
         catch (e) { try { obj.Destroy(); } catch (_) { } throw e; } // not under any root, so nothing else would remove it
@@ -613,10 +626,11 @@
             await obj.SetLayer(5);
         }
 
-        return obj;
+        return fresh(gen, obj);
     }
 
     async function createCustomPiece(parent, player, pos) {
+        const gen = drawGen; // (see fresh)
         let modelName;
         if (player === 1) modelName = PIECE_MODELS[1];
         else if (player === 2) modelName = PIECE_MODELS[2];
@@ -660,7 +674,7 @@
             return null;
         }
 
-        return piece;
+        return fresh(gen, piece);
     }
 
     const SOUND_FILES = { place: 3, flip: 3, pass: 1, win: 1, draw: 1, reset: 1 }; // name: number of takes
@@ -1084,6 +1098,7 @@
     let lastMoveMarker = null;
     let lastMoveMaking = null;
     async function makeLastMoveMarker(dots, radius, flatten, colorHex) {
+        const gen = drawGen; // (see fresh)
         const root = await new BS.GameObject("LastMoveMarker").Async();
         try {
             await root.SetParent(state.piecesRoot, false);
@@ -1098,7 +1113,7 @@
             try { root.Destroy(); } catch (err) { }
             throw e;
         }
-        return root;
+        return fresh(gen, root);
     }
     // `where` gives the marker's position, asked again after building it: the board may have moved on
     // (a reset, another move) while the marker was being made.
@@ -1110,7 +1125,7 @@
             // the next move tries again.
             lastMoveMaking = lastMoveMaking || make();
             try { lastMoveMarker = await lastMoveMaking; }
-            catch (e) { console.warn("Last-move marker failed", e); lastMoveMaking = null; return; }
+            catch (e) { if (e !== STALE) console.warn("Last-move marker failed", e); lastMoveMaking = null; return; }
             if (!lastMoveMarker) { lastMoveMaking = null; return; }
         }
         const pos = where();
@@ -1149,6 +1164,7 @@
             return;
         }
         state.syncLock = true;
+        const gen = drawGen;
 
         try {
             const game = reversiGame;
@@ -1158,6 +1174,7 @@
             for (let r = 0; r < 8; r++) {
                 for (let c = 0; c < 8; c++) {
                     syncPromises.push((async () => {
+                        if (gen !== drawGen) return; // the board was deleted meanwhile
                         const cell = game.board[r][c]; // 0, 1, or 2
                         const key = `${r}_${c}`;
                         
@@ -1230,7 +1247,11 @@
                     })());
                 }
             }
-            await Promise.all(syncPromises);
+            // (a board deleted meanwhile: what was being made for it is gone, and there is nothing left to draw)
+            const drawn = await Promise.allSettled(syncPromises);
+            if (gen !== drawGen) return;
+            const failed = drawn.find(d => d.status === 'rejected');
+            if (failed) throw failed.reason;
             await placeLastMoveMarker(lastMovePos, () => makeLastMoveMarker([[0, 0, 0]], 0.07, [1, 0.35, 1], COLORS.lastMove));
             updateTurnBoard();
 
@@ -2633,6 +2654,8 @@
                 P.culled = false;
                 await opts.redraw();
                 await build();
+                // (a panel that failed to build counts as a failed build: deleted and tried again)
+                if (!config.hideUI && !P.ui) throw new Error("the panel wasn't built");
             } catch (e) {
                 retryAt = steadyNow() + 10000;
                 await deleteGame(); // whatever was built of it
